@@ -1,0 +1,54 @@
+name: JUST Notice Monitor
+
+on:
+  schedule:
+    # Runs automatically every 15 minutes, 24/7
+    - cron: "*/15 * * * *"
+  workflow_dispatch: # Allows you to trigger a manual test run with 1 click
+
+permissions:
+  contents: write # Required so the bot can save updated seen_notices.json back to the repo
+
+concurrency:
+  group: notice-monitor
+  cancel-in-progress: false
+
+jobs:
+  check-notices:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run JUST Notice Monitor
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SMTP_EMAIL: ${{ secrets.SMTP_EMAIL }}
+          SMTP_APP_PASSWORD: ${{ secrets.SMTP_APP_PASSWORD }}
+          RECIPIENT_EMAIL: ${{ secrets.RECIPIENT_EMAIL }}
+        run: python monitor.py
+
+      - name: Commit and push updated state if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add seen_notices.json
+          if git diff --staged --quiet; then
+            echo "No state changes to commit."
+          else
+            git commit -m "chore: update seen notices state [skip ci]"
+            git pull --rebase origin ${{ github.ref_name }}
+            git push
+          fi
