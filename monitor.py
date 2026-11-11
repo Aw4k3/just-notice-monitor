@@ -3,6 +3,7 @@ import html
 import json
 import logging
 import os
+import re
 import smtplib
 import sys
 import time
@@ -18,8 +19,7 @@ from urllib3.util.retry import Retry
 # ---------------------------------------------------------------------------
 # Configuration & Logging Setup
 # ---------------------------------------------------------------------------
-# Tip: Remove Hall from tag_excludes if you also want Hall notices!
-API_URL = "https://api.v2.just.edu.bd/api/notices?page=null&ref=null&tag_excludes=Job,Tender&search=&limit=25"
+API_URL = "https://api.v2.just.edu.bd/api/notices?page=null&ref=null&tag_excludes=Job,Hall,Tender&search=&limit=20"
 WEB_BASE_URL = "https://just.edu.bd/notices"
 API_BASE_URL = "https://api.v2.just.edu.bd"
 STATE_FILE = "seen_notices.json"
@@ -69,10 +69,288 @@ def create_http_session() -> requests.Session:
 
 
 # ---------------------------------------------------------------------------
-# Telegram /start Welcome Reply Handler
+# Date Parsing & Chronological Sorting (Bypasses Pinned Notices)
 # ---------------------------------------------------------------------------
-def handle_telegram_commands(session: requests.Session, state: dict) -> bool:
-    """Checks for new /start commands sent to the bot and sends a welcome message."""
+def parse_date_obj(raw_date: str) -> datetime:
+    """Parses any API date string into a datetime object for accurate chronological sorting."""
+    if not raw_date:
+        return datetime.min
+    raw_str = str(raw_date).strip()
+
+    # Check common ISO and human-readable formats
+    clean_str = re.sub(r"(\d+)(st|nd|rd|th)", r"\1", raw_str)
+    formats = [
+        "%Y-%m-%dT%H:%M:%S.%fZ",
+        "%Y-%m-%dT%H:%M:%SZ",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d",
+        "%d %b %Y",
+        "%d %B %Y",
+        "%d-%m-%Y",
+        "%d/%m/%Y",
+    ]
+    for fmt in formats:
+        try:
+            return datetime.strptime(clean_str[:26].rstrip("Z") + ("Z" if "Z" in fmt else ""), fmt)
+        except ValueError:
+            continue
+
+    # Fallback: Extract YYYY-MM-DD if present anywhere in string
+    iso_match = re.search(r"(\d{4}-\d{2}-\d{2})", clean_str)
+    if iso_match:
+        try:
+            return datetime.strptime(iso_match.group(1), "%Y-%m-%d")
+        except ValueError:
+            pass
+
+    return datetime.min
+
+
+def format_date(raw_date: str) -> str:
+    dt = parse_date_obj(raw_date)
+    if dt != datetime.min:
+        return dt.strftime("%d %b %Y")
+    return str(raw_date).strip() if raw_date else "Date not specified"
+
+
+def get_truly_latest_notice(notices: list[dict]) -> dict:
+    """
+    Finds the chronologically newest notice, ignoring older pinned notices at index 0.
+    """
+    if not notices:
+        return {}
+    # Sort descending by parsed timestamp; if two notices have the exact same date,
+    # non-pinned notices come first, preserving the API's relative order.
+    sorted_notices = sorted(
+        notices,
+        key=lambda n: (not n.get("is_pinned", False), n.get("timestamp", 0.0)),
+        reverse=True,
+    )
+    # Also compare purely by timestamp in case a newly published notice is also pinned
+    newest_by_date = max(notices, key=lambda n: n.get("timestamp", 0.0))
+    if newest_by_date.get("timestamp", 0.0) > 0:
+        return newest_by_date
+    return sorted_notices[0]
+
+
+# ---------------------------------------------------------------------------
+# Direct JSON API Fetcher & Drive Link Extractor
+# ---------------------------------------------------------------------------
+def find_attachment_url(obj) -> str:
+    """
+    Recursively inspects the notice JSON object to extract a direct Google Drive link
+    or PDF/attachment URL regardless of the exact key name.
+    """
+    found_urls = []
+
+    def _walk(item):
+        if isinstance(item, str):
+            val = item.strip()
+            if "drive.google.com" in val or "docs.google.com" in val:
+                found_urls.insert(0, val)  # Highest priority: Direct Google Drive link
+            elif val.startswith(("http://", "https://")) and any(
+                ext in val.lower() for ext in (".pdf", ".doc", ".docx", ".jpg", ".jpeg", ".png", "/uploads/", "/storage/", "/files/")
+            ):
+                found_urls.append(val)
+        elif isinstance(item, dict):
+            # Check priority attachment keys first
+            for k in ("drive_link", "driveLink", "google_drive", "file_url", "fileUrl", "attachment", "file", "url", "link", "pdf", "path", "src"):
+                if k in item and item[k]:
+                    _walk(item[k])
+            for k, v in item.items():
+                if k not in ("slug", "id", "_id", "title", "description", "body"):
+                    _walk(v)
+        elif isinstance(item, list):
+            for sub in item:
+                _walk(sub)
+
+    _walk(obj)
+    return found_urls[0] if found_urls else ""
+
+
+def extract_notice_list(payload) -> list[dict]:
+    if isinstance(payload, list):
+        return payload
+    if isinstance(payload, dict):
+        for key in ("data", "notices", "docs", "items", "results", "rows", "content"):
+            val = payload.get(key)
+            if isinstance(val, list):
+                return val
+            if isinstance(val, dict):
+                for subkey in ("data", "notices", "docs", "items", "results", "rows"):
+                    if isinstance(val.get(subkey), list):
+                        return val[subkey]
+    return []
+
+
+def normalize_notice(raw: dict) -> dict:
+    # 1. Title
+    title = (
+        raw.get("title")
+        or raw.get("name")
+        or raw.get("heading")
+        or raw.get("subject")
+        or "Untitled JUST Notice"
+    )
+    title = " ".join(str(title).split())
+
+    # 2. Date & Chronological Timestamp
+    raw_date = (
+        raw.get("publish_date")
+        or raw.get("published_at")
+        or raw.get("publishedAt")
+        or raw.get("date")
+        or raw.get("notice_date")
+        or raw.get("created_at")
+        or raw.get("createdAt")
+        or ""
+    )
+    dt_obj = parse_date_obj(raw_date)
+    pub_date = format_date(raw_date)
+    timestamp = dt_obj.timestamp() if dt_obj != datetime.min else 0.0
+
+    # Check if notice is marked as pinned/highlighted in JSON
+    is_pinned = bool(
+        raw.get("is_pinned")
+        or raw.get("isPinned")
+        or raw.get("pinned")
+        or raw.get("highlighted")
+        or raw.get("is_highlighted")
+    )
+
+    # 3. Tags / Category
+    raw_tags = raw.get("tags") or raw.get("tag") or raw.get("category") or raw.get("type") or "General"
+    if isinstance(raw_tags, list):
+        tags = ", ".join(
+            str(t.get("name") or t.get("title") or t) if isinstance(t, dict) else str(t)
+            for t in raw_tags
+        )
+    elif isinstance(raw_tags, dict):
+        tags = str(raw_tags.get("name") or raw_tags.get("title") or "General")
+    else:
+        tags = str(raw_tags)
+
+    # 4. Direct Google Drive / Attachment Link
+    download_url = find_attachment_url(raw)
+    if not download_url:
+        # Check relative path fallback
+        rel = raw.get("file") or raw.get("attachment") or raw.get("path") or ""
+        if isinstance(rel, str) and rel.strip():
+            download_url = urljoin(API_BASE_URL + "/", rel.strip().lstrip("/"))
+        else:
+            download_url = WEB_BASE_URL
+
+    # 5. Website Detail URL
+    slug_or_id = raw.get("slug") or raw.get("_id") or raw.get("id") or raw.get("uid") or ""
+    if slug_or_id:
+        detail_url = f"https://just.edu.bd/notices/{slug_or_id}"
+    else:
+        detail_url = WEB_BASE_URL
+
+    # 6. Unique Deterministic ID
+    raw_id = str(raw.get("_id") or raw.get("id") or raw.get("uid") or raw.get("slug") or "").strip()
+    if not raw_id:
+        key_str = f"{pub_date}|{title}|{download_url}"
+        raw_id = hashlib.sha256(key_str.encode("utf-8")).hexdigest()[:16]
+
+    return {
+        "id": raw_id,
+        "title": title,
+        "date": pub_date,
+        "timestamp": timestamp,
+        "is_pinned": is_pinned,
+        "tags": tags or "General",
+        "detail_url": detail_url,
+        "download_url": download_url,
+    }
+
+
+def fetch_notices(session: requests.Session) -> list[dict]:
+    logger.info(f"Fetching notices from JSON API: {API_URL}")
+    resp = session.get(API_URL, timeout=25)
+    resp.raise_for_status()
+    payload = resp.json()
+
+    raw_items = extract_notice_list(payload)
+    if not raw_items:
+        logger.warning("API responded, but no notice list found.")
+        return []
+
+    # Log the keys and sample values of the first notice so you can see the exact JSON structure in GitHub logs
+    sample = raw_items[0]
+    logger.info(f"API returned {len(raw_items)} notices. Sample keys: {list(sample.keys())}")
+
+    notices = []
+    seen_ids = set()
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        norm = normalize_notice(item)
+        if norm["id"] not in seen_ids:
+            seen_ids.add(norm["id"])
+            notices.append(norm)
+
+    logger.info(f"Successfully normalized {len(notices)} notices.")
+    return notices
+
+
+# ---------------------------------------------------------------------------
+# Notification Channels (Telegram + Optional Gmail SMTP)
+# ---------------------------------------------------------------------------
+def build_telegram_notice_html(notice: dict, header: str = "🔔 <b>New JUST Notice Published</b>") -> str:
+    safe_title = html.escape(notice["title"])
+    safe_date = html.escape(notice["date"])
+    safe_tags = html.escape(notice["tags"])
+    detail_url = html.escape(notice["detail_url"])
+    download_url = html.escape(notice["download_url"])
+
+    return (
+        f"{header}\n\n"
+        f"📌 <b>Title:</b> {safe_title}\n"
+        f"📅 <b>Date:</b> {safe_date}\n"
+        f"🏷️ <b>Tags:</b> <code>{safe_tags}</code>\n\n"
+        f"🔗 <a href=\"{detail_url}\">View Notice on Website</a>\n"
+        f"📥 <a href=\"{download_url}\">Download Official Attachment</a>"
+    )
+
+
+def send_telegram_alert(
+    session: requests.Session,
+    notice: dict,
+    chat_id: str | int | None = None,
+    header: str = "🔔 <b>New JUST Notice Published</b>",
+) -> bool:
+    target_chat = chat_id or TELEGRAM_CHAT_ID
+    if not TELEGRAM_BOT_TOKEN or not target_chat:
+        logger.warning("Telegram credentials not configured. Skipping Telegram.")
+        return False
+
+    message_html = build_telegram_notice_html(notice, header=header)
+    api_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload = {
+        "chat_id": target_chat,
+        "text": message_html,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": False,
+    }
+
+    try:
+        resp = session.post(api_url, json=payload, timeout=20)
+        resp.raise_for_status()
+        logger.info(f"Telegram notification sent to {target_chat} for notice [{notice['id']}].")
+        return True
+    except Exception as exc:
+        logger.error(f"Telegram notification failed for [{notice['id']}]: {exc}")
+        return False
+
+
+def handle_telegram_commands(
+    session: requests.Session, state: dict, latest_notice: dict | None
+) -> bool:
+    """
+    Checks for new /start commands sent to the bot, replies with a welcome message,
+    and immediately sends the latest non-pinned notice.
+    """
     if not TELEGRAM_BOT_TOKEN:
         return False
 
@@ -106,8 +384,7 @@ def handle_telegram_commands(session: requests.Session, state: dict) -> bool:
                     "You are now connected! I automatically check the official "
                     "Jashore University of Science and Technology notice board "
                     "(<code>just.edu.bd/notices</code>) 24/7.\n\n"
-                    "Whenever a new notice is published, you will receive an instant "
-                    "notification here with the title, date, and direct PDF download link."
+                    "Here is the latest notice published on the website:"
                 )
                 send_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
                 session.post(
@@ -115,7 +392,14 @@ def handle_telegram_commands(session: requests.Session, state: dict) -> bool:
                     json={"chat_id": chat_id, "text": welcome_msg, "parse_mode": "HTML"},
                     timeout=15,
                 )
-                logger.info(f"Sent /start welcome reply to chat_id {chat_id}.")
+                if latest_notice:
+                    send_telegram_alert(
+                        session,
+                        latest_notice,
+                        chat_id=chat_id,
+                        header="📢 <b>Latest Published Notice</b>",
+                    )
+                logger.info(f"Sent /start welcome + latest notice to chat_id {chat_id}.")
 
         if changed:
             state["_meta"] = {"last_update_id": last_update_id}
@@ -123,193 +407,6 @@ def handle_telegram_commands(session: requests.Session, state: dict) -> bool:
         logger.warning(f"Could not check Telegram commands: {exc}")
 
     return changed
-
-
-# ---------------------------------------------------------------------------
-# Direct JSON API Fetcher & Parser
-# ---------------------------------------------------------------------------
-def format_date(raw_date: str) -> str:
-    """Formats ISO or raw date strings into clean DD MMM YYYY format."""
-    if not raw_date:
-        return "Date not specified"
-    raw_str = str(raw_date).strip()
-    for fmt in ("%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
-        try:
-            dt = datetime.strptime(raw_str[:26].rstrip("Z") + ("Z" if "Z" in fmt else ""), fmt)
-            return dt.strftime("%d %b %Y")
-        except ValueError:
-            continue
-    return raw_str
-
-
-def extract_notice_list(payload) -> list[dict]:
-    """Finds the list of notice objects inside the API JSON response."""
-    if isinstance(payload, list):
-        return payload
-    if isinstance(payload, dict):
-        # Check common pagination wrapper keys
-        for key in ("data", "notices", "docs", "items", "results", "rows", "content"):
-            val = payload.get(key)
-            if isinstance(val, list):
-                return val
-            if isinstance(val, dict):
-                for subkey in ("data", "notices", "docs", "items", "results", "rows"):
-                    if isinstance(val.get(subkey), list):
-                        return val[subkey]
-    return []
-
-
-def normalize_notice(raw: dict) -> dict:
-    """Maps a raw JSON notice object from api.v2.just.edu.bd into standard fields."""
-    # 1. Title
-    title = (
-        raw.get("title")
-        or raw.get("name")
-        or raw.get("heading")
-        or raw.get("subject")
-        or "Untitled JUST Notice"
-    )
-    title = " ".join(str(title).split())
-
-    # 2. Date
-    raw_date = (
-        raw.get("publish_date")
-        or raw.get("published_at")
-        or raw.get("publishedAt")
-        or raw.get("date")
-        or raw.get("notice_date")
-        or raw.get("created_at")
-        or raw.get("createdAt")
-        or ""
-    )
-    pub_date = format_date(raw_date)
-
-    # 3. Tags / Category
-    raw_tags = raw.get("tags") or raw.get("tag") or raw.get("category") or raw.get("type") or "General"
-    if isinstance(raw_tags, list):
-        tags = ", ".join(
-            str(t.get("name") or t.get("title") or t) if isinstance(t, dict) else str(t)
-            for t in raw_tags
-        )
-    elif isinstance(raw_tags, dict):
-        tags = str(raw_tags.get("name") or raw_tags.get("title") or "General")
-    else:
-        tags = str(raw_tags)
-
-    # 4. Attachment / Download Link
-    raw_file = (
-        raw.get("attachment")
-        or raw.get("file")
-        or raw.get("file_url")
-        or raw.get("fileUrl")
-        or raw.get("pdf")
-        or raw.get("document")
-        or raw.get("path")
-        or raw.get("url")
-        or ""
-    )
-    if isinstance(raw_file, list) and raw_file:
-        raw_file = raw_file[0]
-    if isinstance(raw_file, dict):
-        raw_file = raw_file.get("url") or raw_file.get("path") or raw_file.get("src") or ""
-
-    raw_file_str = str(raw_file).strip()
-    if raw_file_str.startswith("http"):
-        download_url = raw_file_str
-    elif raw_file_str:
-        download_url = urljoin(API_BASE_URL + "/", raw_file_str.lstrip("/"))
-    else:
-        download_url = WEB_BASE_URL
-
-    # 5. Detail URL on just.edu.bd
-    slug_or_id = raw.get("slug") or raw.get("_id") or raw.get("id") or raw.get("uid") or ""
-    if slug_or_id:
-        detail_url = f"https://just.edu.bd/notices/{slug_or_id}"
-    else:
-        detail_url = WEB_BASE_URL
-
-    # 6. Unique Deterministic ID
-    raw_id = str(raw.get("_id") or raw.get("id") or raw.get("uid") or raw.get("slug") or "").strip()
-    if not raw_id:
-        key_str = f"{pub_date}|{title}|{download_url}"
-        raw_id = hashlib.sha256(key_str.encode("utf-8")).hexdigest()[:16]
-
-    return {
-        "id": raw_id,
-        "title": title,
-        "date": pub_date,
-        "tags": tags or "General",
-        "detail_url": detail_url,
-        "download_url": download_url,
-    }
-
-
-def fetch_notices(session: requests.Session) -> list[dict]:
-    logger.info(f"Fetching notices from JSON API: {API_URL}")
-    resp = session.get(API_URL, timeout=25)
-    resp.raise_for_status()
-    payload = resp.json()
-
-    raw_items = extract_notice_list(payload)
-    if not raw_items:
-        logger.warning(f"API responded, but no notice list found. Top-level keys: {list(payload.keys()) if isinstance(payload, dict) else type(payload)}")
-        return []
-
-    logger.info(f"API returned {len(raw_items)} raw notice items. Sample keys: {list(raw_items[0].keys())}")
-
-    notices = []
-    seen_ids = set()
-    for item in raw_items:
-        if not isinstance(item, dict):
-            continue
-        norm = normalize_notice(item)
-        if norm["id"] not in seen_ids:
-            seen_ids.add(norm["id"])
-            notices.append(norm)
-
-    logger.info(f"Successfully normalized {len(notices)} notices.")
-    return notices
-
-
-# ---------------------------------------------------------------------------
-# Notification Channels (Telegram + Optional Gmail SMTP)
-# ---------------------------------------------------------------------------
-def send_telegram_alert(session: requests.Session, notice: dict) -> bool:
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        logger.warning("Telegram credentials not configured. Skipping Telegram.")
-        return False
-
-    safe_title = html.escape(notice["title"])
-    safe_date = html.escape(notice["date"])
-    safe_tags = html.escape(notice["tags"])
-    detail_url = html.escape(notice["detail_url"])
-    download_url = html.escape(notice["download_url"])
-
-    message_html = (
-        f"🔔 <b>New JUST Notice Published</b>\n\n"
-        f"📌 <b>Title:</b> {safe_title}\n"
-        f"📅 <b>Date:</b> {safe_date}\n"
-        f"🏷️ <b>Tags:</b> <code>{safe_tags}</code>\n\n"
-        f"🔗 <a href=\"{detail_url}\">View Notice on Website</a>\n"
-        f"📥 <a href=\"{download_url}\">Download Official Attachment</a>"
-    )
-
-    api_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = {
-        "chat_id": TELEGRAM_CHAT_ID,
-        "text": message_html,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": False,
-    }
-
-    try:
-        resp = session.post(api_url, json=payload, timeout=20)
-        resp.raise_for_status()
-        logger.info(f"Telegram notification sent for notice [{notice['id']}].")
-        return True
-    except Exception as exc:
-        logger.error(f"Telegram notification failed for [{notice['id']}]: {exc}")
-        return False
 
 
 def send_email_alert(notice: dict) -> bool:
@@ -346,7 +443,7 @@ def send_email_alert(notice: dict) -> bool:
             </a>
             <a href="{html.escape(notice['download_url'])}"
                style="background-color: #198754; color: #ffffff; padding: 10px 16px; text-decoration: none; border-radius: 5px; display: inline-block;">
-               📥 Download PDF / Attachment
+               📥 Download Official Attachment
             </a>
           </div>
         </div>
@@ -392,41 +489,61 @@ def save_state(state: dict) -> None:
 
 
 def main() -> None:
+    force_test = "--test" in sys.argv
     session = create_http_session()
     state = load_state()
-
-    cmd_updated = handle_telegram_commands(session, state)
-
-    notice_keys = [k for k in state.keys() if k != "_meta"]
-    is_first_run = len(notice_keys) == 0
-    email_enabled = bool(SMTP_EMAIL and SMTP_APP_PASSWORD)
 
     try:
         notices = fetch_notices(session)
     except Exception as exc:
         logger.error(f"API unreachable or parsing failed: {exc}")
-        if cmd_updated:
-            save_state(state)
         sys.exit(0)
 
     if not notices:
         logger.warning("No notices were returned by the API. Exiting safely.")
-        if cmd_updated:
-            save_state(state)
         sys.exit(0)
 
-    # First-Run Initialization: Seed existing notices and send the top 1 notice as a live test
+    # Identify the true chronologically latest notice (ignoring older pinned notices)
+    latest_notice = get_truly_latest_notice(notices)
+    logger.info(
+        f"Chronologically latest notice: '{latest_notice.get('title')}' "
+        f"({latest_notice.get('date')}) -> Attachment: {latest_notice.get('download_url')}"
+    )
+
+    # 1. If running with --test flag, immediately send the latest notice to Telegram and exit
+    if force_test:
+        logger.info("Running in --test mode! Sending the latest notice to Telegram...")
+        send_telegram_alert(
+            session,
+            latest_notice,
+            header="🧪 <b>Test Alert: Latest Published Notice</b>",
+        )
+        return
+
+    # 2. Check if anyone sent /start to the Telegram bot and reply with the latest notice
+    cmd_updated = handle_telegram_commands(session, state, latest_notice)
+
+    notice_keys = [k for k in state.keys() if k != "_meta"]
+    is_first_run = len(notice_keys) == 0
+    email_enabled = bool(SMTP_EMAIL and SMTP_APP_PASSWORD)
+
+    # 3. First-Run Initialization: Seed all 20 notices and send ONLY the chronologically newest notice
     if is_first_run:
         logger.info("First run detected! Seeding existing notices into state...")
         now_iso = datetime.now(timezone.utc).isoformat()
-        for idx, item in enumerate(notices):
-            if idx == 0:
-                logger.info(f"Sending test notification for latest notice: {item['title']}")
-                tg_ok = send_telegram_alert(session, item)
+        latest_id = latest_notice["id"]
+
+        for item in notices:
+            if item["id"] == latest_id:
+                logger.info(f"Sending initial notification for latest notice: {item['title']}")
+                tg_ok = send_telegram_alert(
+                    session, item, header="📢 <b>Latest JUST Notice (Initial Sync)</b>"
+                )
                 em_ok = send_email_alert(item) if email_enabled else True
                 state[item["id"]] = {
                     "title": item["title"],
                     "date": item["date"],
+                    "download_url": item["download_url"],
                     "telegram_sent": tg_ok,
                     "email_sent": em_ok,
                     "first_seen": now_iso,
@@ -435,6 +552,7 @@ def main() -> None:
                 state[item["id"]] = {
                     "title": item["title"],
                     "date": item["date"],
+                    "download_url": item["download_url"],
                     "telegram_sent": True,
                     "email_sent": True,
                     "first_seen": now_iso,
@@ -443,9 +561,11 @@ def main() -> None:
         logger.info("Initial seed complete. Future runs will alert only on brand-new notices.")
         return
 
-    # Normal Run: Process from bottom to top (chronological order)
+    # 4. Normal Run: Sort chronologically (oldest to newest) and alert on any unseen notice
     state_changed = cmd_updated
-    for item in reversed(notices):
+    chronological_notices = sorted(notices, key=lambda n: n.get("timestamp", 0.0))
+
+    for item in chronological_notices:
         nid = item["id"]
         record = state.get(nid, {})
 
@@ -466,6 +586,7 @@ def main() -> None:
         state[nid] = {
             "title": item["title"],
             "date": item["date"],
+            "download_url": item["download_url"],
             "telegram_sent": tg_ok,
             "email_sent": em_ok,
             "first_seen": record.get("first_seen", datetime.now(timezone.utc).isoformat()),
