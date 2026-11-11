@@ -19,17 +19,18 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 # ---------------------------------------------------------------------------
 # Configuration & Logging Setup
 # ---------------------------------------------------------------------------
-# Unfiltered endpoint: Includes General, Hall, Job, and Tender notices!
 API_URL = "https://api.v2.just.edu.bd/api/notices?page=null&ref=null&search=&limit=20"
 WEB_BASE_URL = "https://just.edu.bd/notices"
 STATE_FILE = "seen_notices.json"
+
+# Tags that are NOT visible on the default just.edu.bd/notices page
+HIDDEN_SITE_TAGS = {"hall", "job", "tender"}
 
 # Bangladesh Standard Time (UTC+6)
 BD_TZ = timezone(timedelta(hours=6))
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-FORCE_TEST = os.getenv("FORCE_TEST", "false").strip().lower() == "true" or "--test" in sys.argv
 
 SMTP_EMAIL = os.getenv("SMTP_EMAIL", "").strip()
 SMTP_APP_PASSWORD = os.getenv("SMTP_APP_PASSWORD", "").strip()
@@ -73,13 +74,9 @@ def create_http_session() -> requests.Session:
 
 
 # ---------------------------------------------------------------------------
-# Exact JUST v2 JSON Parser & Chronological Sorter
+# JUST v2 JSON Parser & Chronological Sorter
 # ---------------------------------------------------------------------------
 def parse_show_date_to_bd(raw_date: str) -> tuple[str, float]:
-    """
-    Converts JUST ISO UTC date (e.g. '2026-11-10T18:00:00.000Z' or '2026-11-11T10:54:32.295Z')
-    to Bangladesh Time (UTC+6 -> '11 Nov 2026') and returns (formatted_date_str, timestamp).
-    """
     if not raw_date:
         return "Date not specified", 0.0
     try:
@@ -92,7 +89,6 @@ def parse_show_date_to_bd(raw_date: str) -> tuple[str, float]:
 
 
 def object_id_timestamp(oid: str) -> int:
-    """Extracts the Unix second creation timestamp from the first 8 hex chars of MongoDB _id."""
     try:
         return int(str(oid)[:8], 16)
     except Exception:
@@ -117,6 +113,9 @@ def normalize_notice(raw: dict) -> dict:
         tags_list = ["General"]
         tags = "General"
 
+    tags_lower = [t.lower() for t in tags_list]
+    is_hidden_on_default_site = any(t in HIDDEN_SITE_TAGS for t in tags_lower)
+
     download_url = str(raw.get("file_src") or "").strip() or WEB_BASE_URL
 
     return {
@@ -127,14 +126,15 @@ def normalize_notice(raw: dict) -> dict:
         "created_ts": created_ts,
         "is_pinned": is_pinned,
         "tags": tags,
-        "tags_lower": [t.lower() for t in tags_list],
+        "tags_lower": tags_lower,
+        "hide_site_url": is_hidden_on_default_site,
         "detail_url": WEB_BASE_URL,
         "download_url": download_url,
     }
 
 
 def fetch_notices(session: requests.Session) -> list[dict]:
-    logger.info(f"Fetching all notices (General, Hall, Job, Tender) from: {API_URL}")
+    logger.info(f"Fetching notices from: {API_URL}")
     try:
         resp = session.get(API_URL, timeout=25)
     except requests.exceptions.SSLError:
@@ -159,15 +159,12 @@ def fetch_notices(session: requests.Session) -> list[dict]:
             seen_ids.add(norm["id"])
             notices.append(norm)
 
-    logger.info(f"Successfully parsed {len(notices)} notices (Total in DB: {payload.get('count', 'N/A')}).")
+    logger.info(f"Parsed {len(notices)} notices.")
     return notices
 
 
 def get_truly_latest_notice(notices: list[dict]) -> dict:
-    """
-    Returns the newest notice ignoring pinned items (`pin: true`), sorted by
-    publication date (`show_date`) and exact upload timestamp (`_id`).
-    """
+    """Returns the newest notice ignoring pinned items (`pin: true`)."""
     if not notices:
         return {}
     non_pinned = [n for n in notices if not n.get("is_pinned", False)]
@@ -196,17 +193,22 @@ def build_telegram_notice_html(notice: dict, header: str | None = None) -> str:
     safe_title = html.escape(notice["title"])
     safe_date = html.escape(notice["date"])
     safe_tags = html.escape(notice["tags"])
-    detail_url = html.escape(notice["detail_url"])
     download_url = html.escape(notice["download_url"])
 
-    return (
+    msg = (
         f"{top_header}\n\n"
         f"📌 <b>Title:</b> {safe_title}\n"
         f"📅 <b>Date:</b> {safe_date}\n"
         f"🏷️ <b>Tags:</b> <code>{safe_tags}</code>\n\n"
-        f"📥 <a href=\"{download_url}\">Download Official Attachment (Google Drive)</a>\n"
-        f"🔗 <a href=\"{detail_url}\">View Notice Board on Website</a>"
+        f"📥 <a href=\"{download_url}\">Download Official Attachment (Google Drive)</a>"
     )
+
+    # Only add "View Notice Board on Website" if it is NOT a Hall, Job, or Tender notice
+    if not notice.get("hide_site_url", False):
+        detail_url = html.escape(notice["detail_url"])
+        msg += f"\n🔗 <a href=\"{detail_url}\">View Notice Board on Website</a>"
+
+    return msg
 
 
 def send_telegram_message(session: requests.Session, chat_id: str | int, html_text: str) -> bool:
@@ -233,36 +235,64 @@ def send_telegram_message(session: requests.Session, chat_id: str | int, html_te
         return False
 
 
+def get_target_chats(state: dict) -> list[str]:
+    """Returns all subscribed chat IDs (owner + anyone who pressed /start)."""
+    chats = set()
+    if TELEGRAM_CHAT_ID:
+        chats.add(str(TELEGRAM_CHAT_ID))
+    meta = state.get("_meta", {})
+    for cid in meta.get("onboarded_chats", []):
+        if cid:
+            chats.add(str(cid))
+    return sorted(chats)
+
+
 def send_telegram_alert(
     session: requests.Session,
     notice: dict,
+    state: dict | None = None,
     chat_id: str | int | None = None,
     header: str | None = None,
 ) -> bool:
-    target_chat = chat_id or TELEGRAM_CHAT_ID
     msg_html = build_telegram_notice_html(notice, header=header)
-    return send_telegram_message(session, target_chat, msg_html)
+
+    if chat_id is not None:
+        return send_telegram_message(session, chat_id, msg_html)
+
+    targets = get_target_chats(state or {})
+    if not targets:
+        logger.warning("No target Telegram chat_ids configured.")
+        return False
+
+    any_ok = False
+    for target in targets:
+        if send_telegram_message(session, target, msg_html):
+            any_ok = True
+    return any_ok
 
 
 def handle_telegram_commands(
     session: requests.Session, state: dict, latest_notice: dict | None
 ) -> bool:
     """
-    Replies to /start with a welcome message + "The Last Notice" card
-    (ignoring pinned notices and including the direct Google Drive link).
+    Handles /start commands:
+    - 1st time for a user: Sends full welcome + note about Tender/Job/Hall notices + The Last Notice.
+    - 2nd+ time for the same user: Replies that the bot is already running and no restart is needed.
     """
     if not TELEGRAM_BOT_TOKEN:
         return False
 
     meta = state.get("_meta", {})
     last_update_id = meta.get("last_update_id", 0)
+    onboarded_chats = set(str(c) for c in meta.get("onboarded_chats", []))
+
     api_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates"
     params = {"timeout": 5}
     if last_update_id:
         params["offset"] = last_update_id + 1
 
     changed = False
-    replied_chats = set()
+    replied_this_run = set()
 
     try:
         resp = session.get(api_url, params=params, timeout=15)
@@ -281,16 +311,31 @@ def handle_telegram_commands(
             text = message.get("text", "").strip()
             chat_id = message.get("chat", {}).get("id")
 
-            if text.lower().startswith("/start") and chat_id and chat_id not in replied_chats:
-                replied_chats.add(chat_id)
+            if not chat_id or not text.lower().startswith("/start"):
+                continue
+
+            chat_id_str = str(chat_id)
+            if chat_id_str in replied_this_run:
+                continue
+            replied_this_run.add(chat_id_str)
+
+            # Check if this user has already used /start before
+            if chat_id_str not in onboarded_chats:
                 welcome_msg = (
                     "👋 <b>Welcome to the JUST Notice Monitor!</b> 🎓🔔\n\n"
                     "You are now connected! I automatically check the official "
                     "Jashore University of Science and Technology notice board "
-                    "(General, Hall, Job &amp; Tender) 24/7.\n\n"
-                    "Here is the last notice published on the website:"
+                    "(<code>just.edu.bd/notices</code>) 24/7.\n\n"
+                    "ℹ️ <b>Note:</b> Notices for <b>Tender, Jobs, and Hall</b> are hidden "
+                    "by default on the main website notice board, so I track them directly "
+                    "from the university server and deliver their official Google Drive "
+                    "attachments straight to you here.\n\n"
+                    "Here is the last notice published:"
                 )
-                send_telegram_message(session, chat_id, welcome_msg)
+                if send_telegram_message(session, chat_id, welcome_msg):
+                    onboarded_chats.add(chat_id_str)
+                    changed = True
+
                 if latest_notice:
                     send_telegram_alert(
                         session,
@@ -298,9 +343,19 @@ def handle_telegram_commands(
                         chat_id=chat_id,
                         header="📢 <b>The Last Notice</b>",
                     )
+            else:
+                already_running_msg = (
+                    "✅ <b>The monitor is already running 24/7!</b>\n"
+                    "No need to restart—you are already connected and will automatically "
+                    "receive new notices here as soon as they are published."
+                )
+                send_telegram_message(session, chat_id, already_running_msg)
 
         if changed:
-            state["_meta"] = {"last_update_id": last_update_id}
+            state["_meta"] = {
+                "last_update_id": last_update_id,
+                "onboarded_chats": sorted(onboarded_chats),
+            }
             session.get(api_url, params={"offset": last_update_id + 1, "timeout": 1}, timeout=10)
     except Exception as exc:
         logger.error(f"Error checking Telegram commands: {exc}")
@@ -324,8 +379,18 @@ def send_email_alert(notice: dict) -> bool:
         f"Date: {notice['date']}\n"
         f"Tags: {notice['tags']}\n\n"
         f"Download Official Attachment: {notice['download_url']}\n"
-        f"Notice Board: {notice['detail_url']}\n"
     )
+    if not notice.get("hide_site_url", False):
+        plain_text += f"Notice Board: {notice['detail_url']}\n"
+
+    site_btn_html = ""
+    if not notice.get("hide_site_url", False):
+        site_btn_html = f"""
+            <a href="{html.escape(notice['detail_url'])}"
+               style="background-color: #0b5ed7; color: #ffffff; padding: 10px 16px; text-decoration: none; border-radius: 5px; display: inline-block;">
+               🔗 View Notice Board
+            </a>
+        """
 
     html_body = f"""
     <html>
@@ -340,10 +405,7 @@ def send_email_alert(notice: dict) -> bool:
                style="background-color: #198754; color: #ffffff; padding: 10px 16px; text-decoration: none; border-radius: 5px; margin-right: 10px; display: inline-block;">
                📥 Download Official Attachment (Drive)
             </a>
-            <a href="{html.escape(notice['detail_url'])}"
-               style="background-color: #0b5ed7; color: #ffffff; padding: 10px 16px; text-decoration: none; border-radius: 5px; display: inline-block;">
-               🔗 View Notice Board
-            </a>
+            {site_btn_html}
           </div>
         </div>
       </body>
@@ -397,13 +459,12 @@ def main() -> None:
         if notices:
             latest_notice = get_truly_latest_notice(notices)
             logger.info(
-                f"Latest non-pinned notice: '{latest_notice['title']}' "
-                f"({latest_notice['date']}) -> {latest_notice['download_url']}"
+                f"Latest non-pinned notice: '{latest_notice['title']}' ({latest_notice['date']})"
             )
     except Exception as exc:
         logger.error(f"Failed to fetch notices from JUST API: {exc}")
 
-    # 1. Reply to any new /start commands with the welcome text + The Last Notice
+    # 1. Process /start commands (1st time vs 2nd+ time)
     cmd_updated = handle_telegram_commands(session, state, latest_notice)
     if cmd_updated:
         save_state(state)
@@ -416,7 +477,7 @@ def main() -> None:
     is_first_run = len(notice_keys) == 0
     email_enabled = bool(SMTP_EMAIL and SMTP_APP_PASSWORD)
 
-    # 2. First-Run Initialization: Seed all 20 notices and send only the single newest non-pinned notice
+    # 2. First-Run Initialization (Only runs if seen_notices.json is empty)
     if is_first_run:
         logger.info("First run detected! Seeding all 20 notices into seen_notices.json...")
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -425,7 +486,7 @@ def main() -> None:
         for item in notices:
             if item["id"] == latest_id:
                 tg_ok = send_telegram_alert(
-                    session, item, header="📢 <b>The Last Notice (Initial Sync)</b>"
+                    session, item, state=state, header="📢 <b>The Last Notice</b>"
                 )
                 em_ok = send_email_alert(item) if email_enabled else True
                 state[item["id"]] = {
@@ -448,20 +509,10 @@ def main() -> None:
                     "first_seen": now_iso,
                 }
         save_state(state)
-        logger.info("Initial seed complete! All 20 notices saved.")
+        logger.info("Initial seed complete!")
         return
 
-    # 3. If Force Test was checked on a manual run, send the latest notice card
-    if FORCE_TEST:
-        logger.info("FORCE_TEST is enabled! Sending test notice card to Telegram...")
-        send_telegram_alert(
-            session,
-            latest_notice,
-            header="🧪 <b>Test Alert: The Last Notice</b>",
-        )
-        return
-
-    # 4. Normal Scheduled Run: Send any unseen notices in chronological order
+    # 3. Normal Scheduled Run: Send any unseen notices in chronological order
     state_changed = False
     chronological_notices = sorted(
         notices, key=lambda n: (n.get("show_ts", 0.0), n.get("created_ts", 0))
@@ -477,7 +528,7 @@ def main() -> None:
             continue
 
         logger.info(f"New unseen notice detected: {item['title']} ({item['date']})")
-        tg_ok = tg_already_sent or send_telegram_alert(session, item)
+        tg_ok = tg_already_sent or send_telegram_alert(session, item, state=state)
         if not tg_already_sent:
             time.sleep(1.5)
 
