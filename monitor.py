@@ -3,7 +3,6 @@ import html
 import json
 import logging
 import os
-import re
 import smtplib
 import sys
 import time
@@ -13,16 +12,16 @@ from email.mime.text import MIMEText
 from urllib.parse import urljoin
 
 import requests
-from bs4 import BeautifulSoup
-from playwright.sync_api import sync_playwright
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 # ---------------------------------------------------------------------------
 # Configuration & Logging Setup
 # ---------------------------------------------------------------------------
-TARGET_URL = "https://just.edu.bd/notices"
-BASE_URL = "https://just.edu.bd"
+# Tip: Remove Hall from tag_excludes if you also want Hall notices!
+API_URL = "https://api.v2.just.edu.bd/api/notices?page=null&ref=null&tag_excludes=Job,Tender&search=&limit=25"
+WEB_BASE_URL = "https://just.edu.bd/notices"
+API_BASE_URL = "https://api.v2.just.edu.bd"
 STATE_FILE = "seen_notices.json"
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -39,14 +38,9 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-DATE_REGEX = re.compile(
-    r"\b(\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{4})\b",
-    re.IGNORECASE,
-)
-
 
 # ---------------------------------------------------------------------------
-# HTTP Session for Telegram API
+# Resilient HTTP Session
 # ---------------------------------------------------------------------------
 def create_http_session() -> requests.Session:
     session = requests.Session()
@@ -59,6 +53,18 @@ def create_http_session() -> requests.Session:
     adapter = HTTPAdapter(max_retries=retry_strategy)
     session.mount("https://", adapter)
     session.mount("http://", adapter)
+    session.headers.update(
+        {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/130.0.0.0 Safari/537.36"
+            ),
+            "Accept": "application/json, text/plain, */*",
+            "Origin": "https://just.edu.bd",
+            "Referer": "https://just.edu.bd/",
+        }
+    )
     return session
 
 
@@ -120,150 +126,148 @@ def handle_telegram_commands(session: requests.Session, state: dict) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Headless Browser Scraper (Renders JS on just.edu.bd/notices)
+# Direct JSON API Fetcher & Parser
 # ---------------------------------------------------------------------------
-def make_notice_id(title: str, date_str: str, download_url: str, detail_url: str) -> str:
-    raw_key = f"{date_str.strip()}|{title.strip()}|{download_url.strip() or detail_url.strip()}"
-    return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:16]
-
-
-def fetch_rendered_html() -> str:
-    """Uses Headless Chromium to render the JavaScript notice board on just.edu.bd/notices."""
-    logger.info(f"Launching headless browser to render {TARGET_URL} ...")
-    with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=True,
-            args=["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"],
-        )
-        context = browser.new_context(
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/130.0.0.0 Safari/537.36"
-            )
-        )
-        page = context.new_page()
-
-        # Use domcontentloaded instead of networkidle so it never hangs on background connections
-        logger.info("Navigating to page...")
-        page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=30000)
-
-        # Wait up to 12 seconds for the notice dates or 'Download' links to render
-        logger.info("Waiting for notice items to render in DOM...")
+def format_date(raw_date: str) -> str:
+    """Formats ISO or raw date strings into clean DD MMM YYYY format."""
+    if not raw_date:
+        return "Date not specified"
+    raw_str = str(raw_date).strip()
+    for fmt in ("%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
         try:
-            page.wait_for_function(
-                """() => document.body && (
-                    document.body.innerText.includes('Download') ||
-                    /\\d{1,2}\\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)/i.test(document.body.innerText)
-                )""",
-                timeout=12000,
-            )
-            # Give React 1 extra second to finish rendering all 20 cards
-            page.wait_for_timeout(1000)
-        except Exception:
-            logger.warning("Timed out waiting for 'Download' text; capturing current DOM snapshot.")
-
-        html_content = page.content()
-        browser.close()
-        logger.info(f"Captured rendered HTML ({len(html_content)} bytes).")
-        return html_content
-
-
-def fetch_notices() -> list[dict]:
-    html_content = fetch_rendered_html()
-    soup = BeautifulSoup(html_content, "lxml")
-    notices = []
-    seen_in_page = set()
-
-    # Strategy 1: Match every rendered notice block that has a date
-    all_elements = soup.find_all(["div", "li", "tr", "article", "section"])
-    for elem in all_elements:
-        elem_text = " ".join(elem.get_text(" ", strip=True).split())
-        date_matches = DATE_REGEX.findall(elem_text)
-
-        # A single notice card has exactly 1 publication date inside it
-        if len(date_matches) != 1:
+            dt = datetime.strptime(raw_str[:26].rstrip("Z") + ("Z" if "Z" in fmt else ""), fmt)
+            return dt.strftime("%d %b %Y")
+        except ValueError:
             continue
+    return raw_str
 
-        # Check if a smaller child element already has this exact single date (we want the tightest card container)
-        child_has_same = False
-        for child in elem.find_all(["div", "li", "tr", "article"], recursive=False):
-            child_text = " ".join(child.get_text(" ", strip=True).split())
-            if len(DATE_REGEX.findall(child_text)) == 1 and len(child_text) > 25:
-                child_has_same = True
-                break
-        if child_has_same:
-            continue
 
-        raw_lines = [
-            line.strip()
-            for line in elem.get_text("\n", strip=True).splitlines()
-            if line.strip()
-        ]
-        if len(raw_lines) < 2:
-            continue
+def extract_notice_list(payload) -> list[dict]:
+    """Finds the list of notice objects inside the API JSON response."""
+    if isinstance(payload, list):
+        return payload
+    if isinstance(payload, dict):
+        # Check common pagination wrapper keys
+        for key in ("data", "notices", "docs", "items", "results", "rows", "content"):
+            val = payload.get(key)
+            if isinstance(val, list):
+                return val
+            if isinstance(val, dict):
+                for subkey in ("data", "notices", "docs", "items", "results", "rows"):
+                    if isinstance(val.get(subkey), list):
+                        return val[subkey]
+    return []
 
-        pub_date = date_matches[0]
 
-        # Extract Tags
-        tags = "General"
-        for i, line in enumerate(raw_lines):
-            if line.lower().startswith("tags:"):
-                tag_val = line[5:].strip()
-                if not tag_val and i + 1 < len(raw_lines):
-                    tag_val = raw_lines[i + 1]
-                tags = tag_val or "General"
-                break
+def normalize_notice(raw: dict) -> dict:
+    """Maps a raw JSON notice object from api.v2.just.edu.bd into standard fields."""
+    # 1. Title
+    title = (
+        raw.get("title")
+        or raw.get("name")
+        or raw.get("heading")
+        or raw.get("subject")
+        or "Untitled JUST Notice"
+    )
+    title = " ".join(str(title).split())
 
-        # Extract Links (Download & Detail URL)
-        download_url = TARGET_URL
-        detail_url = TARGET_URL
-        title_candidates = []
+    # 2. Date
+    raw_date = (
+        raw.get("publish_date")
+        or raw.get("published_at")
+        or raw.get("publishedAt")
+        or raw.get("date")
+        or raw.get("notice_date")
+        or raw.get("created_at")
+        or raw.get("createdAt")
+        or ""
+    )
+    pub_date = format_date(raw_date)
 
-        for a_tag in elem.find_all("a", href=True):
-            href = urljoin(BASE_URL, a_tag["href"].strip())
-            txt = " ".join(a_tag.get_text().split())
-            if txt.lower() == "download" or href.lower().endswith((".pdf", ".doc", ".docx", ".jpg", ".png")):
-                download_url = href
-            elif len(txt) > 5 and not txt.lower().startswith("tags"):
-                title_candidates.append(txt)
-                detail_url = href
-
-        # Extract Title
-        if title_candidates:
-            title = max(title_candidates, key=len)
-        else:
-            filtered = [
-                line
-                for line in raw_lines
-                if pub_date not in line
-                and not line.lower().startswith("tags")
-                and line.lower() != "download"
-                and not line.lower().startswith("circular")
-                and line.lower() not in {"general", "admission", "job", "noc", "tender", "hall"}
-            ]
-            title = max(filtered, key=len) if filtered else ""
-
-        if not title or len(title) < 4:
-            continue
-
-        notice_id = make_notice_id(title, pub_date, download_url, detail_url)
-        if notice_id in seen_in_page:
-            continue
-        seen_in_page.add(notice_id)
-
-        notices.append(
-            {
-                "id": notice_id,
-                "title": title,
-                "date": pub_date,
-                "tags": tags,
-                "detail_url": detail_url,
-                "download_url": download_url,
-            }
+    # 3. Tags / Category
+    raw_tags = raw.get("tags") or raw.get("tag") or raw.get("category") or raw.get("type") or "General"
+    if isinstance(raw_tags, list):
+        tags = ", ".join(
+            str(t.get("name") or t.get("title") or t) if isinstance(t, dict) else str(t)
+            for t in raw_tags
         )
+    elif isinstance(raw_tags, dict):
+        tags = str(raw_tags.get("name") or raw_tags.get("title") or "General")
+    else:
+        tags = str(raw_tags)
 
-    logger.info(f"Parsed {len(notices)} notices from the rendered page.")
+    # 4. Attachment / Download Link
+    raw_file = (
+        raw.get("attachment")
+        or raw.get("file")
+        or raw.get("file_url")
+        or raw.get("fileUrl")
+        or raw.get("pdf")
+        or raw.get("document")
+        or raw.get("path")
+        or raw.get("url")
+        or ""
+    )
+    if isinstance(raw_file, list) and raw_file:
+        raw_file = raw_file[0]
+    if isinstance(raw_file, dict):
+        raw_file = raw_file.get("url") or raw_file.get("path") or raw_file.get("src") or ""
+
+    raw_file_str = str(raw_file).strip()
+    if raw_file_str.startswith("http"):
+        download_url = raw_file_str
+    elif raw_file_str:
+        download_url = urljoin(API_BASE_URL + "/", raw_file_str.lstrip("/"))
+    else:
+        download_url = WEB_BASE_URL
+
+    # 5. Detail URL on just.edu.bd
+    slug_or_id = raw.get("slug") or raw.get("_id") or raw.get("id") or raw.get("uid") or ""
+    if slug_or_id:
+        detail_url = f"https://just.edu.bd/notices/{slug_or_id}"
+    else:
+        detail_url = WEB_BASE_URL
+
+    # 6. Unique Deterministic ID
+    raw_id = str(raw.get("_id") or raw.get("id") or raw.get("uid") or raw.get("slug") or "").strip()
+    if not raw_id:
+        key_str = f"{pub_date}|{title}|{download_url}"
+        raw_id = hashlib.sha256(key_str.encode("utf-8")).hexdigest()[:16]
+
+    return {
+        "id": raw_id,
+        "title": title,
+        "date": pub_date,
+        "tags": tags or "General",
+        "detail_url": detail_url,
+        "download_url": download_url,
+    }
+
+
+def fetch_notices(session: requests.Session) -> list[dict]:
+    logger.info(f"Fetching notices from JSON API: {API_URL}")
+    resp = session.get(API_URL, timeout=25)
+    resp.raise_for_status()
+    payload = resp.json()
+
+    raw_items = extract_notice_list(payload)
+    if not raw_items:
+        logger.warning(f"API responded, but no notice list found. Top-level keys: {list(payload.keys()) if isinstance(payload, dict) else type(payload)}")
+        return []
+
+    logger.info(f"API returned {len(raw_items)} raw notice items. Sample keys: {list(raw_items[0].keys())}")
+
+    notices = []
+    seen_ids = set()
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        norm = normalize_notice(item)
+        if norm["id"] not in seen_ids:
+            seen_ids.add(norm["id"])
+            notices.append(norm)
+
+    logger.info(f"Successfully normalized {len(notices)} notices.")
     return notices
 
 
@@ -391,24 +395,22 @@ def main() -> None:
     session = create_http_session()
     state = load_state()
 
-    # Check if anyone sent /start to the Telegram bot
     cmd_updated = handle_telegram_commands(session, state)
 
-    # Check if we have any notice entries yet (ignoring the _meta key)
     notice_keys = [k for k in state.keys() if k != "_meta"]
     is_first_run = len(notice_keys) == 0
     email_enabled = bool(SMTP_EMAIL and SMTP_APP_PASSWORD)
 
     try:
-        notices = fetch_notices()
+        notices = fetch_notices(session)
     except Exception as exc:
-        logger.error(f"Website unreachable or browser rendering failed: {exc}")
+        logger.error(f"API unreachable or parsing failed: {exc}")
         if cmd_updated:
             save_state(state)
         sys.exit(0)
 
     if not notices:
-        logger.warning("No notices were extracted from the page. Exiting safely.")
+        logger.warning("No notices were returned by the API. Exiting safely.")
         if cmd_updated:
             save_state(state)
         sys.exit(0)
