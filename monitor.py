@@ -14,6 +14,7 @@ from urllib.parse import urljoin
 
 import requests
 from bs4 import BeautifulSoup
+from playwright.sync_api import sync_playwright
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
@@ -24,11 +25,9 @@ TARGET_URL = "https://just.edu.bd/notices"
 BASE_URL = "https://just.edu.bd"
 STATE_FILE = "seen_notices.json"
 
-# Environment variables (loaded from GitHub Secrets)
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
-# Optional Email variables (automatically skipped if left empty)
 SMTP_EMAIL = os.getenv("SMTP_EMAIL", "").strip()
 SMTP_APP_PASSWORD = os.getenv("SMTP_APP_PASSWORD", "").strip()
 RECIPIENT_EMAIL = os.getenv("RECIPIENT_EMAIL", SMTP_EMAIL).strip()
@@ -47,92 +46,151 @@ DATE_REGEX = re.compile(
 
 
 # ---------------------------------------------------------------------------
-# Resilient HTTP Session (Handles JUST Server Downtime & Slow Responses)
+# HTTP Session for Telegram API
 # ---------------------------------------------------------------------------
 def create_http_session() -> requests.Session:
     session = requests.Session()
     retry_strategy = Retry(
         total=4,
-        backoff_factor=2,  # Waits 2s, 4s, 8s, 16s between retries
+        backoff_factor=2,
         status_forcelist=[429, 500, 502, 503, 504],
         allowed_methods=["GET", "POST"],
     )
     adapter = HTTPAdapter(max_retries=retry_strategy)
     session.mount("https://", adapter)
     session.mount("http://", adapter)
-    session.headers.update(
-        {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/130.0.0.0 Safari/537.36"
-            ),
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "en-US,en;q=0.9,bn;q=0.8",
-        }
-    )
     return session
 
 
 # ---------------------------------------------------------------------------
-# Notice Scraper & Parser
+# Telegram /start Welcome Reply Handler
+# ---------------------------------------------------------------------------
+def handle_telegram_commands(session: requests.Session, state: dict) -> bool:
+    """Checks for new /start commands sent to the bot and sends a welcome message."""
+    if not TELEGRAM_BOT_TOKEN:
+        return False
+
+    meta = state.get("_meta", {})
+    last_update_id = meta.get("last_update_id", 0)
+    api_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates"
+    params = {"timeout": 5}
+    if last_update_id:
+        params["offset"] = last_update_id + 1
+
+    changed = False
+    try:
+        resp = session.get(api_url, params=params, timeout=15)
+        data = resp.json()
+        if not data.get("ok"):
+            return False
+
+        for update in data.get("result", []):
+            update_id = update.get("update_id", 0)
+            if update_id > last_update_id:
+                last_update_id = update_id
+                changed = True
+
+            message = update.get("message", {})
+            text = message.get("text", "").strip()
+            chat_id = message.get("chat", {}).get("id")
+
+            if text.lower().startswith("/start") and chat_id:
+                welcome_msg = (
+                    "👋 <b>Welcome to the JUST Notice Monitor!</b> 🎓🔔\n\n"
+                    "You are now connected! I automatically check the official "
+                    "Jashore University of Science and Technology notice board "
+                    "(<code>just.edu.bd/notices</code>) 24/7.\n\n"
+                    "Whenever a new notice is published, you will receive an instant "
+                    "notification here with the title, date, and direct PDF download link."
+                )
+                send_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+                session.post(
+                    send_url,
+                    json={"chat_id": chat_id, "text": welcome_msg, "parse_mode": "HTML"},
+                    timeout=15,
+                )
+                logger.info(f"Sent /start welcome reply to chat_id {chat_id}.")
+
+        if changed:
+            state["_meta"] = {"last_update_id": last_update_id}
+    except Exception as exc:
+        logger.warning(f"Could not check Telegram commands: {exc}")
+
+    return changed
+
+
+# ---------------------------------------------------------------------------
+# Headless Browser Scraper (Renders JS on just.edu.bd/notices)
 # ---------------------------------------------------------------------------
 def make_notice_id(title: str, date_str: str, download_url: str, detail_url: str) -> str:
-    """Generates a deterministic unique ID for each notice."""
     raw_key = f"{date_str.strip()}|{title.strip()}|{download_url.strip() or detail_url.strip()}"
     return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:16]
 
 
-def fetch_notices(session: requests.Session) -> list[dict]:
-    """Fetches and parses all notices listed on Page 1 of just.edu.bd/notices."""
-    logger.info(f"Fetching notices from {TARGET_URL} ...")
-    response = session.get(TARGET_URL, timeout=30)
-    response.raise_for_status()
+def fetch_rendered_html() -> str:
+    """Uses Headless Chromium to render the JavaScript notice board on just.edu.bd/notices."""
+    logger.info(f"Launching headless browser to render {TARGET_URL} ...")
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context(
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/130.0.0.0 Safari/537.36"
+            )
+        )
+        page = context.new_page()
+        page.goto(TARGET_URL, wait_until="networkidle", timeout=60000)
 
-    soup = BeautifulSoup(response.text, "lxml")
+        # Wait up to 15 seconds for the notice "Download" buttons or dates to appear in the DOM
+        try:
+            page.wait_for_function(
+                """() => document.body.innerText.includes('Download') || /\\d{1,2}\\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)/i.test(document.body.innerText)""",
+                timeout=15000,
+            )
+        except Exception:
+            logger.warning("Timed out waiting for 'Download' text; capturing current DOM snapshot.")
+
+        html_content = page.content()
+        browser.close()
+        return html_content
+
+
+def fetch_notices() -> list[dict]:
+    html_content = fetch_rendered_html()
+    soup = BeautifulSoup(html_content, "lxml")
     notices = []
     seen_in_page = set()
 
-    # Locate every "Download" link on the notice board and inspect its container card/row
-    for a_tag in soup.find_all("a", href=True):
-        link_text = " ".join(a_tag.get_text().split())
-        if link_text.lower() != "download":
+    # Strategy 1: Match every rendered notice block that has a date
+    all_elements = soup.find_all(["div", "li", "tr", "article", "section"])
+    for elem in all_elements:
+        elem_text = " ".join(elem.get_text(" ", strip=True).split())
+        date_matches = DATE_REGEX.findall(elem_text)
+
+        # A single notice card has exactly 1 publication date inside it
+        if len(date_matches) != 1:
             continue
 
-        download_url = urljoin(BASE_URL, a_tag["href"].strip())
-
-        # Climb up DOM parents to find the individual notice card/row container
-        container = a_tag.parent
-        for _ in range(6):
-            if container is None:
+        # Check if a smaller child element already has this exact single date (we want the tightest card container)
+        child_has_same = False
+        for child in elem.find_all(["div", "li", "tr", "article"], recursive=False):
+            child_text = " ".join(child.get_text(" ", strip=True).split())
+            if len(DATE_REGEX.findall(child_text)) == 1 and len(child_text) > 25:
+                child_has_same = True
                 break
-            container_text = " ".join(container.get_text(" ", strip=True).split())
-            # A valid single notice container has a date and strictly 1 Download button
-            dl_count = sum(
-                1
-                for link in container.find_all("a")
-                if " ".join(link.get_text().split()).lower() == "download"
-            )
-            if DATE_REGEX.search(container_text) and dl_count == 1:
-                break
-            container = container.parent
-
-        if not container:
+        if child_has_same:
             continue
 
         raw_lines = [
             line.strip()
-            for line in container.get_text("\n", strip=True).splitlines()
+            for line in elem.get_text("\n", strip=True).splitlines()
             if line.strip()
         ]
+        if len(raw_lines) < 2:
+            continue
 
-        # Extract Date
-        pub_date = "Date not specified"
-        for line in raw_lines:
-            match = DATE_REGEX.search(line)
-            if match:
-                pub_date = match.group(1)
-                break
+        pub_date = date_matches[0]
 
         # Extract Tags
         tags = "General"
@@ -144,28 +202,37 @@ def fetch_notices(session: requests.Session) -> list[dict]:
                 tags = tag_val or "General"
                 break
 
-        # Extract Title and Optional Detail Link
+        # Extract Links (Download & Detail URL)
+        download_url = TARGET_URL
         detail_url = TARGET_URL
         title_candidates = []
-        for link in container.find_all("a", href=True):
-            txt = " ".join(link.get_text().split())
-            if txt.lower() != "download" and len(txt) > 5 and not txt.lower().startswith("tags"):
-                title_candidates.append(txt)
-                detail_url = urljoin(BASE_URL, link["href"].strip())
 
+        for a_tag in elem.find_all("a", href=True):
+            href = urljoin(BASE_URL, a_tag["href"].strip())
+            txt = " ".join(a_tag.get_text().split())
+            if txt.lower() == "download" or href.lower().endswith((".pdf", ".doc", ".docx", ".jpg", ".png")):
+                download_url = href
+            elif len(txt) > 5 and not txt.lower().startswith("tags"):
+                title_candidates.append(txt)
+                detail_url = href
+
+        # Extract Title
         if title_candidates:
             title = max(title_candidates, key=len)
         else:
-            # Fallback: Filter out date, "Tags:", and "Download" lines to isolate the title
             filtered = [
                 line
                 for line in raw_lines
                 if pub_date not in line
                 and not line.lower().startswith("tags")
                 and line.lower() != "download"
-                and line.lower() not in {"circular", "general", "admission", "job", "noc", "tender"}
+                and not line.lower().startswith("circular")
+                and line.lower() not in {"general", "admission", "job", "noc", "tender", "hall"}
             ]
-            title = max(filtered, key=len) if filtered else "Untitled JUST Notice"
+            title = max(filtered, key=len) if filtered else ""
+
+        if not title or len(title) < 4:
+            continue
 
         notice_id = make_notice_id(title, pub_date, download_url, detail_url)
         if notice_id in seen_in_page:
@@ -183,7 +250,7 @@ def fetch_notices(session: requests.Session) -> list[dict]:
             }
         )
 
-    logger.info(f"Parsed {len(notices)} notices from the page.")
+    logger.info(f"Parsed {len(notices)} notices from the rendered page.")
     return notices
 
 
@@ -191,7 +258,6 @@ def fetch_notices(session: requests.Session) -> list[dict]:
 # Notification Channels (Telegram + Optional Gmail SMTP)
 # ---------------------------------------------------------------------------
 def send_telegram_alert(session: requests.Session, notice: dict) -> bool:
-    """Sends a rich HTML-formatted alert via the Official Telegram Bot API."""
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         logger.warning("Telegram credentials not configured. Skipping Telegram.")
         return False
@@ -230,9 +296,7 @@ def send_telegram_alert(session: requests.Session, notice: dict) -> bool:
 
 
 def send_email_alert(notice: dict) -> bool:
-    """Sends an HTML email alert via Gmail SMTP using an App Password."""
     if not SMTP_EMAIL or not SMTP_APP_PASSWORD:
-        logger.info("Email credentials not set; skipping email notification.")
         return False
 
     msg = MIMEMultipart("alternative")
@@ -268,8 +332,6 @@ def send_email_alert(notice: dict) -> bool:
                📥 Download PDF / Attachment
             </a>
           </div>
-          <hr style="margin-top: 24px; border: none; border-top: 1px solid #eee;" />
-          <p style="font-size: 12px; color: #666;">Automated alert from your JUST Notice Monitor (just.edu.bd/notices).</p>
         </div>
       </body>
     </html>
@@ -315,21 +377,30 @@ def save_state(state: dict) -> None:
 def main() -> None:
     session = create_http_session()
     state = load_state()
-    is_first_run = len(state) == 0
+
+    # Check if anyone sent /start to the Telegram bot
+    cmd_updated = handle_telegram_commands(session, state)
+
+    # Check if we have any notice entries yet (ignoring the _meta key)
+    notice_keys = [k for k in state.keys() if k != "_meta"]
+    is_first_run = len(notice_keys) == 0
     email_enabled = bool(SMTP_EMAIL and SMTP_APP_PASSWORD)
 
     try:
-        notices = fetch_notices(session)
+        notices = fetch_notices()
     except Exception as exc:
-        logger.error(f"Website unreachable or parsing failed during this run: {exc}")
-        # Exit 0 on temporary university website downtime so GitHub doesn't spam you with "Workflow Failed" emails
+        logger.error(f"Website unreachable or browser rendering failed: {exc}")
+        if cmd_updated:
+            save_state(state)
         sys.exit(0)
 
     if not notices:
         logger.warning("No notices were extracted from the page. Exiting safely.")
+        if cmd_updated:
+            save_state(state)
         sys.exit(0)
 
-    # First-Run Initialization: Seed existing notices and send ONLY the top 1 notice as a live test
+    # First-Run Initialization: Seed existing notices and send the top 1 notice as a live test
     if is_first_run:
         logger.info("First run detected! Seeding existing notices into state...")
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -358,7 +429,7 @@ def main() -> None:
         return
 
     # Normal Run: Process from bottom to top (chronological order)
-    state_changed = False
+    state_changed = cmd_updated
     for item in reversed(notices):
         nid = item["id"]
         record = state.get(nid, {})
@@ -373,7 +444,7 @@ def main() -> None:
 
         tg_ok = tg_already_sent or send_telegram_alert(session, item)
         if not tg_already_sent:
-            time.sleep(1.5)  # Respect Telegram 1 msg/sec rate limit
+            time.sleep(1.5)
 
         em_ok = em_already_sent or (send_email_alert(item) if email_enabled else True)
 

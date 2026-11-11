@@ -2,12 +2,11 @@ name: JUST Notice Monitor
 
 on:
   schedule:
-    # Runs automatically every 15 minutes, 24/7
     - cron: "*/15 * * * *"
-  workflow_dispatch: # Allows you to trigger a manual test run with 1 click
+  workflow_dispatch:
 
 permissions:
-  contents: write # Required so the bot can save updated seen_notices.json back to the repo
+  contents: write
 
 concurrency:
   group: notice-monitor
@@ -15,7 +14,7 @@ concurrency:
 
 jobs:
   check-notices:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
 
     steps:
@@ -29,7 +28,9 @@ jobs:
           cache: "pip"
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: |
+          pip install -r requirements.txt
+          playwright install --with-deps chromium
 
       - name: Run JUST Notice Monitor
         env:
