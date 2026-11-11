@@ -48,6 +48,6 @@ jobs:
             echo "No state changes to commit."
           else
             git commit -m "chore: update seen notices state [skip ci]"
-            git pull --rebase origin ${{ github.ref_name }}
+            git pull --rebase -X theirs origin ${{ github.ref_name }}
             git push
           fi
