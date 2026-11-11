@@ -15,7 +15,7 @@ concurrency:
 jobs:
   check-notices:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 4
 
     steps:
       - name: Checkout repository
@@ -30,16 +30,16 @@ jobs:
       - name: Install dependencies
         run: |
           pip install -r requirements.txt
-          playwright install --with-deps chromium
+          playwright install chromium
 
       - name: Run JUST Notice Monitor
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          SMTP_EMAIL: ${{ secrets.SMTP_EMAIL }}
+          SMTP_EMAIL: ${{ secrets.TELEGRAM_BOT_EMAIL }}
           SMTP_APP_PASSWORD: ${{ secrets.SMTP_APP_PASSWORD }}
           RECIPIENT_EMAIL: ${{ secrets.RECIPIENT_EMAIL }}
-        run: python monitor.py
+        run: python -u monitor.py
 
       - name: Commit and push updated state if changed
         run: |

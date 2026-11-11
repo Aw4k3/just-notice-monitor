@@ -131,7 +131,10 @@ def fetch_rendered_html() -> str:
     """Uses Headless Chromium to render the JavaScript notice board on just.edu.bd/notices."""
     logger.info(f"Launching headless browser to render {TARGET_URL} ...")
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = p.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"],
+        )
         context = browser.new_context(
             user_agent=(
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -140,19 +143,29 @@ def fetch_rendered_html() -> str:
             )
         )
         page = context.new_page()
-        page.goto(TARGET_URL, wait_until="networkidle", timeout=60000)
 
-        # Wait up to 15 seconds for the notice "Download" buttons or dates to appear in the DOM
+        # Use domcontentloaded instead of networkidle so it never hangs on background connections
+        logger.info("Navigating to page...")
+        page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=30000)
+
+        # Wait up to 12 seconds for the notice dates or 'Download' links to render
+        logger.info("Waiting for notice items to render in DOM...")
         try:
             page.wait_for_function(
-                """() => document.body.innerText.includes('Download') || /\\d{1,2}\\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)/i.test(document.body.innerText)""",
-                timeout=15000,
+                """() => document.body && (
+                    document.body.innerText.includes('Download') ||
+                    /\\d{1,2}\\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)/i.test(document.body.innerText)
+                )""",
+                timeout=12000,
             )
+            # Give React 1 extra second to finish rendering all 20 cards
+            page.wait_for_timeout(1000)
         except Exception:
             logger.warning("Timed out waiting for 'Download' text; capturing current DOM snapshot.")
 
         html_content = page.content()
         browser.close()
+        logger.info(f"Captured rendered HTML ({len(html_content)} bytes).")
         return html_content
 
 
