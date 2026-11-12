@@ -1,3 +1,4 @@
+import base64
 import html
 import json
 import os
@@ -15,11 +16,84 @@ HIDDEN_SITE_TAGS = {"hall", "job", "tender"}
 BD_TZ = timezone(timedelta(hours=6))
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
+GITHUB_REPO = os.getenv("GITHUB_REPO", "Aw4k3/just-notice-monitor").strip()
+STATE_FILE_PATH = "seen_notices.json"
 
-# Tracks users who already pressed /start while the instance is warm
-SEEN_USERS = set()
+# Fast in-memory cache backed by permanent GitHub seen_notices.json storage
+SEEN_USERS_CACHE = set()
 
 
+# ---------------------------------------------------------------------------
+# Permanent Subscriber Storage via GitHub API (seen_notices.json)
+# ---------------------------------------------------------------------------
+def check_and_register_user(chat_id_str: str) -> bool:
+    """
+    Returns True if the user is ALREADY registered, or False if this is their FIRST time.
+    Permanently saves first-time users into seen_notices.json on GitHub so both
+    Vercel and the 15-minute GitHub Actions cron job share the exact same subscriber list!
+    """
+    if chat_id_str in SEEN_USERS_CACHE:
+        return True
+
+    if not GITHUB_TOKEN or not GITHUB_REPO:
+        SEEN_USERS_CACHE.add(chat_id_str)
+        return False
+
+    gh_url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{STATE_FILE_PATH}"
+    headers = {
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+    try:
+        resp = requests.get(gh_url, headers=headers, timeout=8)
+        if resp.status_code == 200:
+            file_info = resp.json()
+            sha = file_info.get("sha")
+            raw_content = base64.b64decode(file_info.get("content", "")).decode("utf-8")
+            state = json.loads(raw_content) if raw_content.strip() else {}
+        else:
+            sha = None
+            state = {}
+
+        meta = state.get("_meta", {})
+        onboarded = set(str(c) for c in meta.get("onboarded_chats", []))
+
+        # Warm the cache with all known users from GitHub
+        SEEN_USERS_CACHE.update(onboarded)
+
+        if chat_id_str in onboarded:
+            return True
+
+        # First-time user! Add them to onboarded_chats and commit back to GitHub
+        onboarded.add(chat_id_str)
+        SEEN_USERS_CACHE.add(chat_id_str)
+        meta["onboarded_chats"] = sorted(onboarded)
+        state["_meta"] = meta
+
+        updated_json = json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True)
+        encoded_content = base64.b64encode(updated_json.encode("utf-8")).decode("utf-8")
+
+        put_payload = {
+            "message": f"chore: register subscriber {chat_id_str} [skip ci]",
+            "content": encoded_content,
+        }
+        if sha:
+            put_payload["sha"] = sha
+
+        requests.put(gh_url, headers=headers, json=put_payload, timeout=8)
+        return False
+    except Exception as exc:
+        print(f"GitHub state sync error: {exc}")
+        SEEN_USERS_CACHE.add(chat_id_str)
+        return False
+
+
+# ---------------------------------------------------------------------------
+# JUST Notice API Parser
+# ---------------------------------------------------------------------------
 def parse_show_date_to_bd(raw_date: str) -> tuple[str, float]:
     if not raw_date:
         return "Date not specified", 0.0
@@ -151,7 +225,9 @@ class handler(BaseHTTPRequestHandler):
 
             if chat_id and text.lower().startswith("/start"):
                 chat_key = str(chat_id)
-                if chat_key in SEEN_USERS:
+                already_registered = check_and_register_user(chat_key)
+
+                if already_registered:
                     already_msg = (
                         "✅ <b>The monitor is already running 24/7!</b>\n"
                         "No need to restart—you are already connected and will automatically "
@@ -159,7 +235,6 @@ class handler(BaseHTTPRequestHandler):
                     )
                     send_telegram_message(chat_id, already_msg)
                 else:
-                    SEEN_USERS.add(chat_key)
                     welcome_msg = (
                         "👋 <b>Welcome to the JUST Notice Monitor!</b> 🎓🔔\n\n"
                         "You are now connected! I automatically check the official "
